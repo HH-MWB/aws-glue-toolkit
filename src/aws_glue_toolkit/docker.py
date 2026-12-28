@@ -17,6 +17,7 @@ from shutil import which
 from subprocess import run as subprocess_run  # nosec B404
 from typing import TYPE_CHECKING, Literal, cast
 
+from aws_glue_toolkit.config import DOCKER_PLATFORM
 from aws_glue_toolkit.dependencies import (
     PipError,
     glue_image_pin_policy,
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
     from subprocess import CompletedProcess  # nosec B404
 
-    from aws_glue_toolkit.config import GlueJobProject
+    from aws_glue_toolkit.config import GlueJobProject, WorkerArch
 
 __all__ = [
     "DockerError",
@@ -279,13 +280,19 @@ def _run_in_container(job: GlueJobProject, spec: _ContainerSpec) -> int:
 # --- Public entry points ---
 
 
-def build_wheels_in_container(job: GlueJobProject, wheels_dir: Path) -> None:
-    """Build wheels inside the worker-arch Glue Docker image.
+def build_wheels_in_container(
+    job: GlueJobProject,
+    wheels_dir: Path,
+    *,
+    target_arch: WorkerArch,
+) -> None:
+    """Build wheels inside the target-arch Glue Docker image.
 
     Args:
         job: Resolved job configuration from ``load_pyproject``.
         wheels_dir: Staging ``wheels/`` directory inside a container-writable
             parent mounted at ``GLUEWHEELS_STAGING_MOUNT``.
+        target_arch: Validated target Glue worker CPU architecture.
 
     Raises:
         DockerError: Docker CLI/daemon failure (including exit
@@ -296,7 +303,7 @@ def build_wheels_in_container(job: GlueJobProject, wheels_dir: Path) -> None:
     """
     spec = _ContainerSpec(
         mode="wheels",
-        platform=job.runtime.worker_docker_platform,
+        platform=DOCKER_PLATFORM[target_arch],
         include_pip=True,
         capture=True,
         extra_mounts=[
@@ -310,15 +317,16 @@ def build_wheels_in_container(job: GlueJobProject, wheels_dir: Path) -> None:
 def run(
     job: GlueJobProject,
     *job_args: str,
-    platform: Literal["native", "worker"] = "native",
+    worker_arch: WorkerArch | None = None,
 ) -> int:
     """Run the Glue job in the official AWS Glue local Docker image.
 
     Args:
         job: Resolved job configuration from ``load_pyproject``.
         *job_args: Extra CLI tokens forwarded to the job script.
-        platform: ``"native"`` for host arch or ``"worker"`` for Glue worker
-            arch.
+        worker_arch: Validated Glue worker CPU architecture, or ``None`` to
+            omit ``--platform`` (uses host native, or the cached local tag on
+            classic Docker image stores).
 
     Returns:
         Exit code returned by the container process (including signals
@@ -331,6 +339,9 @@ def run(
         RequirementPreparationError: A dependency spec could not be prepared.
 
     """
+    docker_platform = (
+        None if worker_arch is None else DOCKER_PLATFORM[worker_arch]
+    )
     script_path = _workspace_path(job.project_dir, job.script)
     has_job_name = any(
         token == "--JOB_NAME"  # noqa: S105  # nosec B105
@@ -344,11 +355,7 @@ def run(
     exec_cmd.extend(args)
     spec = _ContainerSpec(
         mode="run",
-        platform=(
-            None
-            if platform == "native"
-            else job.runtime.worker_docker_platform
-        ),
+        platform=docker_platform,
         include_pip=bool(job.dependencies),
         capture=False,
         pythonpath=[PYTHON_TARGET_MOUNT] if job.dependencies else [],
@@ -360,15 +367,16 @@ def run(
 def run_tests(
     job: GlueJobProject,
     *pytest_args: str,
-    platform: Literal["native", "worker"] = "native",
+    worker_arch: WorkerArch | None = None,
 ) -> int:
     """Run pytest in the official AWS Glue local Docker image.
 
     Args:
         job: Resolved job configuration from ``load_pyproject``.
         *pytest_args: Extra CLI tokens forwarded to ``pytest``.
-        platform: ``"native"`` for host arch or ``"worker"`` for Glue worker
-            arch.
+        worker_arch: Validated Glue worker CPU architecture, or ``None`` to
+            omit ``--platform`` (uses host native, or the cached local tag on
+            classic Docker image stores).
 
     Returns:
         Exit code returned by the container process (including signals
@@ -382,6 +390,9 @@ def run_tests(
         RequirementPreparationError: A dependency spec could not be prepared.
 
     """
+    docker_platform = (
+        None if worker_arch is None else DOCKER_PLATFORM[worker_arch]
+    )
     if not job.tests_dir.is_dir():
         msg = f"tests directory not found: {job.tests_dir}"
         raise ValueError(msg)
@@ -401,11 +412,7 @@ def run_tests(
     )
     spec = _ContainerSpec(
         mode="test",
-        platform=(
-            None
-            if platform == "native"
-            else job.runtime.worker_docker_platform
-        ),
+        platform=docker_platform,
         include_pip=bool(job.dependencies),
         capture=False,
         pythonpath=pythonpath,

@@ -2,17 +2,20 @@
 
 Commands:
 
-- ``build`` — ``--mode host`` (default) or ``container``
-- ``run`` / ``test`` — ``--platform native`` (default) or ``worker``
+- ``build`` — ``--mode host`` (default) or ``container``, optional
+  ``--worker-arch x86_64|arm64`` (defaults to ``pyproject.toml``)
+- ``run`` / ``test`` — optional ``--worker-arch x86_64|arm64`` (omits
+  ``--platform`` when unset: uses host native, or cached local tag on classic
+  Docker image stores)
 
 Example::
 
     gtk build ./my-glue-job
-    gtk build ./my-glue-job --mode container
+    gtk build ./my-glue-job --mode container --worker-arch arm64
     gtk run ./my-glue-job
-    gtk run ./my-glue-job --platform worker
+    gtk run ./my-glue-job --worker-arch x86_64
     gtk test ./my-glue-job
-    gtk test ./my-glue-job --platform worker
+    gtk test ./my-glue-job --worker-arch arm64
 
 """
 
@@ -21,6 +24,7 @@ from __future__ import annotations
 import sys
 from enum import IntEnum
 from pathlib import Path
+from platform import machine
 from tomllib import TOMLDecodeError
 from typing import TYPE_CHECKING, Annotated, Literal, TypeVar
 
@@ -31,7 +35,14 @@ from pydantic.types import (
 )
 
 from aws_glue_toolkit.build import build as build_job
-from aws_glue_toolkit.config import UnsupportedGlueVersionError, load_pyproject
+from aws_glue_toolkit.config import (
+    DOCKER_PLATFORM,
+    UnsupportedGlueVersionError,
+    UnsupportedWorkerArchError,
+    WorkerArch,  # noqa: TC001  # CLI coercion needs runtime type
+    load_pyproject,
+    resolve_worker_arch,
+)
 from aws_glue_toolkit.dependencies import (
     PipError,
     RequirementPreparationError,
@@ -57,7 +68,8 @@ app = App(
     help=(
         "AWS Glue development lifecycle toolkit. "
         "build --mode chooses where pip runs (host|container); "
-        "run|test --platform chooses Glue image arch (native|worker)."
+        "--worker-arch selects the Glue worker CPU architecture "
+        "(x86_64|arm64)."
     ),
     result_action="print_non_int_sys_exit",
 )
@@ -69,7 +81,7 @@ class GtkExitCode(IntEnum):
     """Process exit codes returned by ``gtk`` subcommands on failure.
 
     Values follow BSD ``sysexits.h`` (64-78): ``0`` is success, ``1`` is
-    reserved for unhandled failures.
+    reserved for unhandled, CLI parse, or child failures.
     """
 
     DATAERR = 65  # pip or dependency failure (build, run, test)
@@ -89,6 +101,7 @@ _LOAD_ERROR_RULES: tuple[_ErrorRule, ...] = (
             ValidationError,
             ValueError,
             UnsupportedGlueVersionError,
+            UnsupportedWorkerArchError,
         ),
         GtkExitCode.CONFIG,
     ),
@@ -109,11 +122,53 @@ _BUILD_ERROR_RULES: tuple[_ErrorRule, ...] = (
 )
 
 
+# --- Diagnostics ---
+
+
+def _detect_host_worker_arch() -> WorkerArch | None:
+    """Return the host CPU architecture as a ``WorkerArch``, or ``None``."""
+    normalized = machine().lower()
+    if normalized in {"x86_64", "amd64"}:
+        return "x86_64"
+    if normalized in {"arm64", "aarch64"}:
+        return "arm64"
+    return None
+
+
+def _format_cross_arch_hint(target_arch: WorkerArch) -> str | None:
+    """Return a cross-arch Docker hint when host differs from target."""
+    host_arch = _detect_host_worker_arch()
+    if host_arch is None or host_arch == target_arch:
+        return None
+    docker_platform = DOCKER_PLATFORM[target_arch]
+    return (
+        f"Could not run {target_arch} Docker ({docker_platform}) "
+        f"on this {host_arch} host. Cross-architecture runs require "
+        "QEMU emulation (or Rosetta on Apple Silicon for linux/amd64) "
+        f"or a matching {target_arch} host."
+    )
+
+
+def _emit_mismatch_notice(project_worker_arch: WorkerArch) -> None:
+    """Warn on stderr when no arch is passed on a mismatched host."""
+    host_arch = _detect_host_worker_arch()
+    if host_arch is not None and host_arch != project_worker_arch:
+        msg = (
+            f"Note: no --worker-arch passed (host is {host_arch}, "
+            f"project worker_arch is {project_worker_arch}); "
+            f"pass --worker-arch {project_worker_arch} for worker parity.\n"
+        )
+        _ = sys.stderr.write(msg)
+
+
+# --- Command runners ---
+
+
 def _call_with_error_handling(
     action: Callable[[], T],
     rules: Sequence[_ErrorRule],
     *,
-    worker_platform: str | None = None,
+    target_arch: WorkerArch | None = None,
 ) -> T | int:
     """Call ``action``, writing error text and returning exit code on match."""
     try:
@@ -126,43 +181,61 @@ def _call_with_error_handling(
         if code is None:
             raise
         message = str(err)
-        if isinstance(err, DockerError) and worker_platform is not None:
-            message = (
-                f"{message}\n"
-                f"Could not run worker-arch Docker ({worker_platform}). "
-                "On ARM hosts this usually needs QEMU (or an amd64 machine)."
-            )
+        if isinstance(err, DockerError) and target_arch is not None:
+            hint = _format_cross_arch_hint(target_arch)
+            if hint is not None:
+                message = f"{message}\n{hint}"
         _ = sys.stderr.write(f"{message}\n")
         return int(code)
 
 
-def _run_job_command(
+def _run_container_command(
     job_dir: Path,
-    rules: Sequence[_ErrorRule],
-    invoke: Callable[[GlueJobProject], int],
+    invoke: Callable[[GlueJobProject, WorkerArch | None], int],
     *,
-    use_worker_platform: bool,
+    worker_arch: WorkerArch | None,
 ) -> int:
-    """Load job and invoke ``invoke`` with command error handling."""
+    """Load job, validate optional ``worker_arch``, and run in Docker."""
     loaded = _call_with_error_handling(
         lambda: load_pyproject(job_dir),
         _LOAD_ERROR_RULES,
     )
     if isinstance(loaded, int):
         return loaded
-    worker_platform = (
-        loaded.runtime.worker_docker_platform if use_worker_platform else None
+    selected_arch: WorkerArch | int | None = (
+        None
+        if worker_arch is None
+        else _call_with_error_handling(
+            lambda: resolve_worker_arch(loaded.runtime, worker_arch),
+            _LOAD_ERROR_RULES,
+        )
     )
+    if isinstance(selected_arch, int):
+        return selected_arch
+    if selected_arch is None:
+        _emit_mismatch_notice(loaded.worker_arch)
     return _call_with_error_handling(
-        lambda: invoke(loaded),
-        rules,
-        worker_platform=worker_platform,
+        lambda: invoke(loaded, selected_arch),
+        _RUN_ERROR_RULES,
+        target_arch=selected_arch,
     )
 
 
 # --- Commands ---
 
 _DEFAULT_JOB_DIR: DirectoryPath = Path()
+
+
+def _invoke_build(
+    job: GlueJobProject,
+    *,
+    mode: Literal["host", "container"],
+    target_arch: WorkerArch,
+) -> int:
+    """Run ``build_job`` and print the output summary."""
+    project_dir = build_job(job, mode=mode, target_arch=target_arch)
+    _ = sys.stdout.write(f"Wrote {target_arch} zip files to {project_dir}.\n")
+    return 0
 
 
 @app.command
@@ -175,30 +248,48 @@ def build(
             name="--mode",
             help=(
                 "host pip (default) or Glue container "
-                "(worker-arch; needs Docker)."
+                "(target worker_arch; needs Docker)."
             ),
         ),
     ] = "host",
+    worker_arch: Annotated[
+        WorkerArch | None,
+        Parameter(
+            name="--worker-arch",
+            help=(
+                "Target Glue worker CPU architecture (x86_64|arm64); "
+                "defaults to pyproject.toml worker_arch."
+            ),
+        ),
+    ] = None,
 ) -> int:
     """Build gluewheels and dependencies zips under the job directory.
 
     Writes ``{name}-{version}.dependencies.zip`` and
     ``{name}-{version}.gluewheels.zip``. Default ``--mode host`` resolves and
     bundles portable wheels on the host; ``--mode container`` builds wheels in
-    the worker-arch Glue image. Omits any package whose resolved version
+    the target-arch Glue image. Omits any package whose resolved version
     matches a Glue image pin.
     """
-
-    def _run_build(job: GlueJobProject) -> int:
-        project_dir = build_job(job, mode=mode)
-        _ = sys.stdout.write(f"Wrote zip files to {project_dir}.\n")
-        return 0
-
-    return _run_job_command(
-        job_dir,
+    loaded = _call_with_error_handling(
+        lambda: load_pyproject(job_dir),
+        _LOAD_ERROR_RULES,
+    )
+    if isinstance(loaded, int):
+        return loaded
+    arch: WorkerArch | int = _call_with_error_handling(
+        lambda: resolve_worker_arch(
+            loaded.runtime,
+            loaded.worker_arch if worker_arch is None else worker_arch,
+        ),
+        _LOAD_ERROR_RULES,
+    )
+    if isinstance(arch, int):
+        return arch
+    return _call_with_error_handling(
+        lambda: _invoke_build(loaded, mode=mode, target_arch=arch),
         _BUILD_ERROR_RULES,
-        _run_build,
-        use_worker_platform=mode == "container",
+        target_arch=arch if mode == "container" else None,
     )
 
 
@@ -207,29 +298,30 @@ def run(
     job_dir: DirectoryPath = _DEFAULT_JOB_DIR,
     /,
     *job_args: Annotated[str, Parameter(allow_leading_hyphen=True)],
-    platform: Annotated[
-        Literal["native", "worker"],
+    worker_arch: Annotated[
+        WorkerArch | None,
         Parameter(
-            name="--platform",
+            name="--worker-arch",
             help=(
-                "native (default; host arch via Docker multi-arch) or "
-                "worker (Glue job workers; may need QEMU on ARM)."
+                "Run in Glue worker CPU architecture container "
+                "(x86_64|arm64); defaults to host native architecture."
             ),
         ),
-    ] = "native",
+    ] = None,
 ) -> int:
     """Run the job in the official AWS Glue local Docker image.
 
     Installs job dependencies into the ephemeral container when present.
     Passes ``--JOB_NAME`` from ``project.name`` unless overridden.
     Forwards additional tokens after ``job_dir`` to the job for
-    ``getResolvedOptions``. Container stdout and stderr pass through unchanged.
+    ``getResolvedOptions``. Container stdout and stderr pass through unchanged;
+    when ``--worker-arch`` is omitted on a mismatched host, ``gtk`` writes a
+    one-line notice to stderr before starting Docker.
     """
-    return _run_job_command(
+    return _run_container_command(
         job_dir,
-        _RUN_ERROR_RULES,
-        lambda job: docker_run(job, *job_args, platform=platform),
-        use_worker_platform=platform == "worker",
+        lambda job, arch: docker_run(job, *job_args, worker_arch=arch),
+        worker_arch=worker_arch,
     )
 
 
@@ -238,16 +330,16 @@ def pytest_command(
     job_dir: DirectoryPath = _DEFAULT_JOB_DIR,
     /,
     *pytest_args: Annotated[str, Parameter(allow_leading_hyphen=True)],
-    platform: Annotated[
-        Literal["native", "worker"],
+    worker_arch: Annotated[
+        WorkerArch | None,
         Parameter(
-            name="--platform",
+            name="--worker-arch",
             help=(
-                "native (default; host arch via Docker multi-arch) or "
-                "worker (Glue job workers; may need QEMU on ARM)."
+                "Run in Glue worker CPU architecture container "
+                "(x86_64|arm64); defaults to host native architecture."
             ),
         ),
-    ] = "native",
+    ] = None,
 ) -> int:
     """Run pytest in the official AWS Glue local Docker image.
 
@@ -255,11 +347,16 @@ def pytest_command(
     Uses ``tool.aws-glue-toolkit.tests`` and sets ``PYTHONPATH`` to
     ``source`` (and the pip install target when job dependencies are
     present). Forwards additional tokens after ``job_dir`` to ``pytest``.
-    Container stdout and stderr pass through unchanged.
+    Container stdout and stderr pass through unchanged; when ``--worker-arch``
+    is omitted on a mismatched host, ``gtk`` writes a one-line notice to
+    stderr before starting Docker.
     """
-    return _run_job_command(
+    return _run_container_command(
         job_dir,
-        _RUN_ERROR_RULES,
-        lambda job: docker_run_tests(job, *pytest_args, platform=platform),
-        use_worker_platform=platform == "worker",
+        lambda job, arch: docker_run_tests(
+            job,
+            *pytest_args,
+            worker_arch=arch,
+        ),
+        worker_arch=worker_arch,
     )

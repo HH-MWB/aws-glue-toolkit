@@ -45,8 +45,8 @@ from aws_glue_toolkit.config import (
     resolve_worker_arch,
 )
 from aws_glue_toolkit.dependencies import (
+    DependencySpecError,
     PipError,
-    RequirementPreparationError,
 )
 from aws_glue_toolkit.docker import (
     DockerError,
@@ -57,7 +57,7 @@ from aws_glue_toolkit.docker import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from aws_glue_toolkit.config import GlueJobProject
+    from aws_glue_toolkit.config import GlueCoreEngines, GlueJobProject
 
 __all__ = ["app"]
 
@@ -110,13 +110,13 @@ _LOAD_ERROR_RULES: tuple[_ErrorRule, ...] = (
 
 _RUN_ERROR_RULES: tuple[_ErrorRule, ...] = (
     ((DockerError,), GtkExitCode.UNAVAILABLE),
-    ((RequirementPreparationError, JobConfigError), GtkExitCode.CONFIG),
+    ((DependencySpecError, JobConfigError), GtkExitCode.CONFIG),
     ((PipError,), GtkExitCode.DATAERR),
 )
 
 _BUILD_ERROR_RULES: tuple[_ErrorRule, ...] = (
     ((DockerError,), GtkExitCode.UNAVAILABLE),
-    ((RequirementPreparationError,), GtkExitCode.CONFIG),
+    ((DependencySpecError,), GtkExitCode.CONFIG),
     ((PipError,), GtkExitCode.DATAERR),
     ((OSError,), GtkExitCode.SOFTWARE),
 )
@@ -149,14 +149,29 @@ def _format_cross_arch_hint(target_arch: WorkerArch) -> str | None:
     )
 
 
-def _emit_mismatch_notice(project_worker_arch: WorkerArch) -> None:
-    """Warn on stderr when no arch is passed on a mismatched host."""
+def _emit_arch_mismatch_notice(project_worker_arch: WorkerArch) -> None:
+    """Warn on stderr when ``--worker-arch`` is omitted on another host."""
     host_arch = _detect_host_worker_arch()
     if host_arch is not None and host_arch != project_worker_arch:
         msg = (
             f"Note: no --worker-arch passed (host is {host_arch}, "
             f"project worker_arch is {project_worker_arch}); "
             f"pass --worker-arch {project_worker_arch} for worker parity.\n"
+        )
+        _ = sys.stderr.write(msg)
+
+
+def _emit_python_mismatch_notice(engines: GlueCoreEngines) -> None:
+    """Warn on stderr when host Python differs from Glue's major.minor."""
+    host_minor = (sys.version_info.major, sys.version_info.minor)
+    if host_minor != engines.python_minor:
+        host = f"{host_minor[0]}.{host_minor[1]}"
+        target = engines.python
+        msg = (
+            f"Warning: host Python is {host}, target Glue Python is "
+            f"{target}; run with Python {target} "
+            f"(e.g. uvx --python {target} aws-glue-toolkit "
+            "build ...) or --mode container if builds fail.\n"
         )
         _ = sys.stderr.write(msg)
 
@@ -213,7 +228,7 @@ def _run_container_command(
     if isinstance(selected_arch, int):
         return selected_arch
     if selected_arch is None:
-        _emit_mismatch_notice(loaded.worker_arch)
+        _emit_arch_mismatch_notice(loaded.worker_arch)
     return _call_with_error_handling(
         lambda: invoke(loaded, selected_arch),
         _RUN_ERROR_RULES,
@@ -266,8 +281,9 @@ def build(
     """Build gluewheels and dependencies zips under the job directory.
 
     Writes ``{name}-{version}.dependencies.zip`` and
-    ``{name}-{version}.gluewheels.zip``. Default ``--mode host`` resolves and
-    bundles portable wheels on the host; ``--mode container`` builds wheels in
+    ``{name}-{version}.gluewheels.zip``. Default ``--mode host`` warns on
+    stderr when host Python differs from Glue's ``major.minor`` and validates
+    wheel tags and ``Requires-Python``; ``--mode container`` builds wheels in
     the target-arch Glue image. Omits any package whose resolved version
     matches a Glue image pin.
     """
@@ -286,6 +302,8 @@ def build(
     )
     if isinstance(arch, int):
         return arch
+    if mode == "host":
+        _emit_python_mismatch_notice(loaded.runtime.core_engines)
     return _call_with_error_handling(
         lambda: _invoke_build(loaded, mode=mode, target_arch=arch),
         _BUILD_ERROR_RULES,

@@ -3,19 +3,22 @@
 Handles ``{name}-{version}.dependencies.zip`` and
 ``{name}-{version}.gluewheels.zip``, host cross-platform wheel resolution,
 and container handoff to
-:func:`aws_glue_toolkit.docker.build_wheels_in_container`.
+:func:`aws_glue_toolkit.docker.build_wheels_in_container`. Pure wheel rules
+live in :mod:`aws_glue_toolkit.wheels`.
 """
 
 from __future__ import annotations
 
 from json import loads
-from re import compile as re_compile
+from pathlib import Path
+from shutil import move
 from subprocess import run as subprocess_run  # nosec B404
 from sys import executable
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.utils import canonicalize_name
 
 from aws_glue_toolkit.config import WHEEL_ARCH
 from aws_glue_toolkit.dependencies import (
@@ -26,11 +29,18 @@ from aws_glue_toolkit.dependencies import (
     rewrite_dependencies_for_host,
 )
 from aws_glue_toolkit.docker import build_wheels_in_container
-from aws_glue_toolkit.workspace import container_temp_dir, pip_workspace
+from aws_glue_toolkit.wheels import (
+    ResolvedPackage,
+    check_resolved_requires_python,
+    compatible_pip_platforms,
+    missing_wheel_pins,
+    partition_pinned_wheels,
+    validate_wheels,
+)
+from aws_glue_toolkit.workspace import pip_workspace, private_temp_dir
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
-    from pathlib import Path
+    from collections.abc import Collection, Sequence
 
     from aws_glue_toolkit.config import (
         GlueJobProject,
@@ -42,160 +52,10 @@ if TYPE_CHECKING:
 __all__ = ["build"]
 
 
-# --- Pure helpers ---
-
-
-_MANYLINUX_PER_GLIBC_RE = re_compile(r"^manylinux_(\d+)_(\d+)_(.+)$")
-_MIN_MANYLINUX_2014: tuple[int, int] = (2, 17)
-_MIN_MANYLINUX_2010: tuple[int, int] = (2, 12)
-_MIN_MANYLINUX_1: tuple[int, int] = (2, 5)
-
-
-def _parse_glibc(glibc: str) -> tuple[int, int]:
-    """Parse a bundled ``major.minor`` glibc string into an integer pair."""
-    major, minor = glibc.split(".")
-    return int(major), int(minor)
-
-
-def _compatible_pip_platforms(
-    wheel_arch: str,
-    max_glibc: tuple[int, int],
-) -> tuple[str, ...]:
-    """Return ordered ``pip --platform`` tags up to ``max_glibc``."""
-    tags = [
-        f"manylinux_2_{minor}_{wheel_arch}"
-        for minor in range(max_glibc[1], _MIN_MANYLINUX_2014[1] - 1, -1)
-    ]
-    tags.append(f"manylinux2014_{wheel_arch}")
-    if wheel_arch == "x86_64":
-        tags.extend(("manylinux2010_x86_64", "manylinux1_x86_64"))
-    return tuple(tags)
-
-
-def _is_manylinux_tag_portable(
-    platform: str,
-    wheel_arch: str,
-    max_glibc: tuple[int, int],
-) -> bool:
-    """Return whether ``platform`` is a compatible ``manylinux`` tag."""
-    legacy_mins: dict[str, tuple[int, int]] = {
-        f"manylinux2014_{wheel_arch}": _MIN_MANYLINUX_2014,
-    }
-    if wheel_arch == "x86_64":
-        legacy_mins["manylinux2010_x86_64"] = _MIN_MANYLINUX_2010
-        legacy_mins["manylinux1_x86_64"] = _MIN_MANYLINUX_1
-    if (min_glibc := legacy_mins.get(platform)) is not None:
-        return min_glibc <= max_glibc
-    match = _MANYLINUX_PER_GLIBC_RE.match(platform)
-    if match is None or match.group(3) != wheel_arch:
-        return False
-    tag_glibc = (int(match.group(1)), int(match.group(2)))
-    return tag_glibc <= max_glibc
-
-
-def _is_wheel_platform_portable(
-    platform: str,
-    wheel_arch: str,
-    max_glibc: tuple[int, int],
-    *,
-    container_mode: bool,
-) -> bool:
-    """Return whether ``platform`` satisfies the target wheel policy."""
-    if platform == "any" or (
-        container_mode and platform == f"linux_{wheel_arch}"
-    ):
-        return True
-    return _is_manylinux_tag_portable(platform, wheel_arch, max_glibc)
-
-
-def _check_wheels_portable(
-    destination: Path,
-    runtime: GlueRuntimeMetadata,
-    target_arch: WorkerArch,
-    *,
-    container_mode: bool,
-) -> None:
-    """Validate platform tags of all wheels under ``destination``.
-
-    Args:
-        destination: Directory containing ``*.whl`` artifacts.
-        runtime: Target Glue runtime metadata providing ``glibc``.
-        target_arch: Target Glue worker CPU architecture.
-        container_mode: Allow ``linux_<wheel_arch>`` tags produced inside the
-            target Glue container when ``True``.
-
-    Raises:
-        PipError: Any wheel has no compatible platform tag.
-
-    """
-    mode = "container" if container_mode else "host"
-    wheel_arch = WHEEL_ARCH[target_arch]
-    max_glibc = _parse_glibc(runtime.glibc)
-    for wheel_path in sorted(destination.glob("*.whl")):
-        _, _, _, tags = parse_wheel_filename(wheel_path.name)
-        platforms = frozenset(tag.platform for tag in tags)
-        portable = any(
-            _is_wheel_platform_portable(
-                platform,
-                wheel_arch,
-                max_glibc,
-                container_mode=container_mode,
-            )
-            for platform in platforms
-        )
-        if portable:
-            continue
-        prefix = (
-            f"'any', 'linux_{wheel_arch}', or "
-            if container_mode
-            else "'any' or "
-        )
-        expected = (
-            f"{prefix}manylinux '*_{wheel_arch}' (glibc <= {runtime.glibc})"
-        )
-        msg = (
-            f"wheel {wheel_path.name} has platform tag(s) "
-            f"{', '.join(sorted(platforms))}; expected {expected} "
-            f"for worker_arch={target_arch!r} in --mode {mode}"
-        )
-        raise PipError(msg)
-
-
-def _missing_wheel_pins(
-    report: Mapping[str, str],
-    destination: Path,
-) -> list[str]:
-    """Return ``name==version`` pins missing from ``destination``."""
-    already = frozenset(
-        canonicalize_name(parse_wheel_filename(path.name)[0])
-        for path in destination.glob("*.whl")
-    )
-    return [
-        f"{name}=={version}"
-        for name, version in sorted(report.items())
-        if canonicalize_name(name) not in already
-    ]
-
-
-def _omit_pinned_wheels(
-    destination: Path,
-    pins: Mapping[str, str],
-) -> dict[str, str]:
-    """Delete Glue-pinned wheels in ``destination``; return kept pins."""
-    kept: dict[str, str] = {}
-    for wheel_path in destination.glob("*.whl"):
-        name, version, _, _ = parse_wheel_filename(wheel_path.name)
-        if pins.get(name) == str(version):
-            wheel_path.unlink()
-        else:
-            kept[name] = str(version)
-    return kept
-
-
 # --- Zip artifacts ---
 
 
-def _write_zip(
+def _zip_directory(
     root: Path,
     destination: Path,
     *,
@@ -233,8 +93,8 @@ def _run_host_pip(args: Sequence[str]) -> None:
         )
 
 
-def _resolve_package_versions(work: Path) -> dict[str, str]:
-    """Resolve ``requirements.in`` to ``name -> version`` via dry-run pip."""
+def _resolve_package_versions(work: Path) -> list[ResolvedPackage]:
+    """Resolve ``requirements.in`` via dry-run pip report without checking."""
     report_path = work / "report.json"
     _run_host_pip(
         [
@@ -251,10 +111,14 @@ def _resolve_package_versions(work: Path) -> dict[str, str]:
         ],
     )
     data = loads(report_path.read_text(encoding="utf-8"))
-    return {
-        item["metadata"]["name"]: item["metadata"]["version"]
+    return [
+        ResolvedPackage(
+            name=str(item["metadata"]["name"]),
+            version=str(item["metadata"]["version"]),
+            requires_python=item["metadata"].get("requires_python"),
+        )
         for item in data["install"]
-    }
+    ]
 
 
 def _build_direct_url_wheels(
@@ -272,7 +136,7 @@ def _build_direct_url_wheels(
     if not url_specs:
         return
     direct_in = work / "direct.in"
-    _ = direct_in.write_text("\n".join(url_specs), encoding="utf-8")
+    _ = direct_in.write_text("\n".join(url_specs) + "\n", encoding="utf-8")
     _run_host_pip(
         [
             "wheel",
@@ -288,37 +152,38 @@ def _build_direct_url_wheels(
     )
 
 
-def _build_wheel_from_sdist(
+def _build_wheel_from_source(
     work: Path,
     destination: Path,
     pin_in: Path,
+    package_name: str,
 ) -> None:
-    """Download one pin without platform tags and build a wheel from sdist."""
-    _run_host_pip(
-        [
-            "download",
-            "--no-deps",
-            "--requirement",
-            str(pin_in),
-            "--constraint",
-            str(work / "constraints.txt"),
-            "--dest",
-            str(destination),
-            "--no-cache-dir",
-        ],
-    )
-    for sdist in sorted(destination.glob("*.tar.gz")):
+    """Build one pin from source in an isolated temporary directory."""
+    with TemporaryDirectory(dir=work) as temp_dir:
+        temp_path = Path(temp_dir)
+        # Scope --no-binary to package_name so PEP 517 build deps can still
+        # use binary wheels.
         _run_host_pip(
             [
                 "wheel",
                 "--no-deps",
+                "--no-binary",
+                package_name,
+                "--requirement",
+                str(pin_in),
+                "--constraint",
+                str(work / "constraints.txt"),
                 "--wheel-dir",
-                str(destination),
+                str(temp_path),
                 "--no-cache-dir",
-                str(sdist),
             ],
         )
-        sdist.unlink()
+        built = sorted(temp_path.glob("*.whl"))
+        if not built:
+            msg = f"no wheel built from source for {package_name}"
+            raise PipError(msg)
+        for wheel in built:
+            _ = move(str(wheel), str(destination / wheel.name))
 
 
 def _download_or_build_wheel(
@@ -328,12 +193,13 @@ def _download_or_build_wheel(
     runtime: GlueRuntimeMetadata,
     target_arch: WorkerArch,
 ) -> None:
-    """Download a binary wheel for ``pin``, or build it from sdist."""
+    """Download a binary wheel for ``pin``, or build it from source."""
     pin_in = work / "pin.in"
     _ = pin_in.write_text(pin + "\n", encoding="utf-8")
-    platforms = _compatible_pip_platforms(
+    package_name = str(canonicalize_name(pin.partition("==")[0]))
+    platforms = compatible_pip_platforms(
         WHEEL_ARCH[target_arch],
-        _parse_glibc(runtime.glibc),
+        runtime.glibc,
     )
     platform_flags = [
         flag for tag in platforms for flag in ("--platform", tag)
@@ -351,16 +217,18 @@ def _download_or_build_wheel(
                 str(destination),
                 *platform_flags,
                 "--python-version",
-                "".join(runtime.core_engines.python.split(".")),
+                runtime.core_engines.python,
                 "--only-binary=:all:",
                 "--no-cache-dir",
             ],
         )
     except PipError as err:
+        # pip emits this text for missing binary wheels, Requires-Python
+        # mismatches, and exhausted network retries (all still fail with 65).
         detail = f"{err.stderr or ''}{err.stdout or ''}{err}".lower()
         if "no matching distribution found" not in detail:
             raise
-        _build_wheel_from_sdist(work, destination, pin_in)
+        _build_wheel_from_source(work, destination, pin_in, package_name)
 
 
 def _bundle_host_wheels(
@@ -373,8 +241,12 @@ def _bundle_host_wheels(
     specs = rewrite_dependencies_for_host(job.dependencies, job.project_dir)
     with pip_workspace(specs, policy.constraint_pins) as work:
         _build_direct_url_wheels(work, destination, specs)
-        report = _resolve_package_versions(work)
-        for pin in _missing_wheel_pins(report, destination):
+        resolved = _resolve_package_versions(work)
+        check_resolved_requires_python(
+            resolved,
+            job.runtime.core_engines.python,
+        )
+        for pin in missing_wheel_pins(resolved, destination):
             _download_or_build_wheel(
                 work,
                 destination,
@@ -387,7 +259,7 @@ def _bundle_host_wheels(
 # --- Gluewheels packaging ---
 
 
-def _write_gluewheels_zip(
+def _package_gluewheels(
     job: GlueJobProject,
     policy: GlueImagePinPolicy,
     target_arch: WorkerArch,
@@ -396,7 +268,7 @@ def _write_gluewheels_zip(
 ) -> None:
     """Bundle, validate, prune, and zip wheels into ``gluewheels.zip``."""
     destination = job.project_dir / job.gluewheels_zip_filename
-    with container_temp_dir(
+    with private_temp_dir(
         container_writable=container_mode,
         subdir="wheels",
     ) as wheels_dir:
@@ -408,21 +280,24 @@ def _write_gluewheels_zip(
             )
         else:
             _bundle_host_wheels(job, policy, wheels_dir, target_arch)
-        _check_wheels_portable(
+        validate_wheels(
             wheels_dir,
             job.runtime,
             target_arch,
             container_mode=container_mode,
         )
-        kept = _omit_pinned_wheels(wheels_dir, policy.omit_pins)
+        to_remove, kept = partition_pinned_wheels(wheels_dir, policy.omit_pins)
+        for wheel_path in to_remove:
+            wheel_path.unlink()
         requirements = "\n".join(
             f"{name}=={version}" for name, version in sorted(kept.items())
         )
+        content = f"{requirements}\n" if requirements else ""
         _ = (wheels_dir / "requirements.txt").write_text(
-            requirements,
+            content,
             encoding="utf-8",
         )
-        _write_zip(wheels_dir.parent, destination)
+        _zip_directory(wheels_dir.parent, destination)
 
 
 # --- Public entry ---
@@ -448,18 +323,18 @@ def build(
     Raises:
         OSError: Host zip I/O failed.
         PipError: Wheel resolution or bundling failed.
-        RequirementPreparationError: A dependency spec could not be prepared.
+        DependencySpecError: A dependency spec could not be prepared.
         DockerError: Docker is unavailable or failed in container mode.
 
     """
-    _write_zip(
+    _zip_directory(
         job.source_dir,
         job.project_dir / job.dependencies_zip_filename,
         pattern="*.py",
         exclude={job.script},
     )
     policy = glue_image_pin_policy(job.runtime, job.dependencies)
-    _write_gluewheels_zip(
+    _package_gluewheels(
         job,
         policy,
         target_arch,

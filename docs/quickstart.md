@@ -23,7 +23,7 @@ Create a directory with a `pyproject.toml`, a `src/` folder for code, and a `tes
     dependencies = ["pandas>=2", "pydantic>=2"]
 
     [tool.aws-glue-toolkit]
-    glue_version = "6.0" # (1)!
+    glue-version = "6.0" # (1)!
     source = "src"
     script = "__main__.py"
     tests = "tests"
@@ -100,6 +100,6 @@ gtk build .   # Writes both zip files next to pyproject.toml
 
 </div>
 
-!!! note "Why `pandas` is not listed above"
+!!! note "When `pandas` is omitted above"
 
-    `pandas` (and matching transitive packages like `numpy` and `typing_extensions`) are omitted from `gluewheels.zip` because they already match Glue 6.0. Pin a different version (for example `pandas==2.2.3`) and `gtk` includes it — see [Glue Runtimes](runtimes.md) for the full preinstalled list.
+    Any wheel matching Glue 6.0 (such as `pandas==2.3.3`, `numpy`, or `typing_extensions`) is omitted from `gluewheels.zip`. Direct dependencies are dropped from `constraints.txt`. So `"pandas>=2"` resolves the latest version on your index and is omitted only if it equals `2.3.3`. Pin `"pandas==2.3.3"` to guarantee omission, or `"pandas==2.2.3"` to bundle a different version (see [Glue Runtimes](runtimes.md)).

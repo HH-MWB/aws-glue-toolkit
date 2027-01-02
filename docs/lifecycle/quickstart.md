@@ -29,7 +29,7 @@ Create a directory with a `pyproject.toml`, a `src/` folder for code, and a `tes
     tests = "tests"
     ```
 
-    1. Pick any bundled AWS Glue 5.0+ release from [Glue Runtimes](runtimes.md).
+    1. Pick any bundled AWS Glue 5.0+ release from [Glue Runtimes](../reference/runtimes.md).
 
 === "src/\_\_main\_\_.py"
 
@@ -61,19 +61,19 @@ Create a directory with a `pyproject.toml`, a `src/` folder for code, and a `tes
 
 ## 2. Test, run, and build
 
-Run these commands inside `my-glue-job/`. Docker is needed for `test` and `run` (the matching Glue image downloads automatically on first use); default `build` runs without Docker.
+Run these commands inside `my-glue-job/`. Docker is needed for `test`, `run`, and `build --mode container` (the matching Glue image downloads automatically on first use). Default `gtk build .` (`--mode host`) needs no Docker for pure-Python packages or matching Linux hosts.
 
 ```bash
 cd my-glue-job
 
-gtk test .    # Runs pytest against tests/ inside Glue 6.0
-gtk run .     # Runs src/__main__.py with spark-submit inside Glue 6.0
-gtk build .   # Writes both zip files next to pyproject.toml
+gtk test .                     # Runs pytest against tests/ inside Glue 6.0
+gtk run .                      # Runs src/__main__.py with spark-submit inside Glue 6.0
+gtk build . --mode container   # Writes both zip files next to pyproject.toml
 ```
 
 ## 3. Inspect what `gtk build` produced
 
-`gtk build .` creates two archives ready to upload to S3:
+`gtk build . --mode container` creates two archives ready to upload to S3:
 
 <div class="grid cards" markdown>
 
@@ -102,4 +102,4 @@ gtk build .   # Writes both zip files next to pyproject.toml
 
 !!! note "When `pandas` is omitted above"
 
-    Any wheel matching Glue 6.0 (such as `pandas==2.3.3`, `numpy`, or `typing_extensions`) is omitted from `gluewheels.zip`. Direct dependencies are dropped from `constraints.txt`. So `"pandas>=2"` resolves the latest version on your index and is omitted only if it equals `2.3.3`. Pin `"pandas==2.3.3"` to guarantee omission, or `"pandas==2.2.3"` to bundle a different version (see [Glue Runtimes](runtimes.md)).
+    Any wheel matching Glue 6.0 (such as `pandas==2.3.3`, `numpy`, or `typing_extensions`) is omitted from `gluewheels.zip`. Direct dependencies are dropped from `constraints.txt`. So `"pandas>=2"` resolves the latest version on your index and is omitted only if it equals `2.3.3`. Pin `"pandas==2.3.3"` to guarantee omission, or `"pandas==2.2.3"` to bundle a different version (see [Glue Runtimes](../reference/runtimes.md)).

@@ -1,6 +1,6 @@
 # Build & Deploy
 
-Once your tests pass locally, `gtk build` turns your job into the exact two zip archives AWS Glue expects. For syntax, flags, and exit codes, see [CLI & Exit Codes](cli.md#gtk-build).
+Once your tests pass locally, `gtk build` turns your job into the exact two zip archives AWS Glue expects. For syntax, flags, and exit codes, see [CLI & Exit Codes](../reference/cli.md#gtk-build).
 
 ## Host vs container builds
 
@@ -35,7 +35,7 @@ Pick where `pip` resolves and builds wheels:
 
 `gtk build` resolves the target architecture in order: `--worker-arch`, then `tool.aws-glue-toolkit.worker-arch`, then the Glue release default (`"x86_64"` for `5.0`, `5.1`, and `6.0`). Passing `arm64` for Glue `5.0` or `5.1` exits with code `78`.
 
-!!! warning "Overwriting `.gluewheels.zip` when building both architectures"
+!!! warning "Overwriting `gluewheels.zip` when building both architectures"
     Output filenames stay `{name}-{version}.gluewheels.zip` without an architecture suffix. If you build both `x86_64` and `arm64` in the same directory, move or rename the first archive before running the second build.
 
 ## Wheel portability checks
@@ -76,7 +76,7 @@ Both files are written directly next to `pyproject.toml`:
             - :lucide-file-text: `requirements.txt` — sorted `name==version` list of kept wheels (empty when every wheel is omitted)
             - :lucide-package: `*.whl` — wheels not matching Glue's preinstalled pins
 
-After checking portability, `gtk` drops any wheel whose canonicalized name (PEP 503) and exact version match the target Glue release (see [Glue Runtimes](runtimes.md)).
+After checking portability, `gtk` drops any wheel whose canonicalized name (PEP 503) and exact version match the target Glue release (see [Glue Runtimes](../reference/runtimes.md)).
 
 !!! example "Overriding a Glue pin"
     Glue 6.0 pins `pandas==2.3.3` and `numpy==2.4.4`. Because every directly declared package is dropped from `constraints.txt` regardless of its version specifier:
@@ -96,3 +96,5 @@ Upload the entry script and both zip archives to Amazon S3, then point your Glue
 | `--additional-python-modules` | `s3://<bucket>/<prefix>/{name}-{version}.gluewheels.zip` |
 
 See AWS's documentation on [using Python libraries with AWS Glue](https://docs.aws.amazon.com/glue/latest/dg/aws-glue-programming-python-libraries.html) for S3 URI formatting details.
+
+For **existing-repo**, **Private PyPI**, **Graviton (`arm64`)**, **pre-commit**, **GitHub Actions**, **AWS CDK**, and **Terraform** workflows, see the [Guides](../guides/existing-repo.md) section.

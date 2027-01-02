@@ -1,5 +1,5 @@
 # ============================================================================
-# Build System & Package Metadata (PEP 517 / PEP 621 / PEP 735)
+# Build System & Package Metadata (PEP 517 / PEP 621 / PEP 639 / PEP 735)
 # ============================================================================
 
 [build-system]
@@ -8,8 +8,8 @@ build-backend = "uv_build"
 
 [project]
 name = "aws-glue-toolkit"
-version = "0.6.0"
-description = "Build validated gluewheels.zip packages and run pytest locally for AWS Glue 5.0, 5.1, and 6.0 (x86_64 and Graviton arm64)."
+version = "0.7.0"
+description = "Build, run, and test AWS Glue 5.0+ jobs locally with validated gluewheels.zip packages from pyproject.toml."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -40,6 +40,8 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
   "Programming Language :: Python :: 3.15",
   "Topic :: Software Development :: Build Tools",
+  "Topic :: Software Development :: Testing",
+  "Typing :: Typed",
 ]
 dependencies = [
   "cyclopts>=4,<5",
@@ -60,7 +62,7 @@ gtk = "aws_glue_toolkit.cli:app"
 
 [dependency-groups]
 dev = [
-  "pre-commit",
+  "pre-commit>=4,<5",
   "pytest>=8,<10",
 ]
 
@@ -112,7 +114,8 @@ max-statements = 15
 # ============================================================================
 
 [tool.pytest.ini_options]
-addopts = "-m 'not docker'"
+testpaths = ["tests"]
+addopts = "-m 'not docker' --strict-markers"
 markers = [
   "docker: tests that run gtk against official AWS Glue Docker images",
 ]
